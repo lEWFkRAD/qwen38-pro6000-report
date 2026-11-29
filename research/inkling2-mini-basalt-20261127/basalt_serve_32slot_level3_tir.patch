@@ -1,0 +1,1567 @@
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/calc.py /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/calc.py
+--- /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/calc.py	1969-12-31 19:00:00.000000000 -0500
++++ /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/calc.py	2026-11-29 12:26:04.984073038 -0500
+@@ -0,0 +1,673 @@
++"""Sandboxed Level 3 Tool-Integrated Reasoning (TIR) engine for Basalt.
++
++Provides a persistent per-request sandboxed Python REPL (`CalcSession`) with:
++  - #5 Self-testing code sandbox (classes, `@dataclass`, `assert` suites, pure-stdlib modules)
++  - #3 Exact symbolic math (`sympy` lazy-imported on demand) + in-memory SQLite (`mem_db`, `mem_sql`)
++  - #2 Authoritative local US Federal Tax & GAAP lookup (`tax_lookup(topic)`, <1ms, zero network)
++  - Strict security: AST allowlist blocking dunders/file/network/exec escapes, isolated `python3 -I -S`
++    child with `RLIMIT_FSIZE=0` (zero file writes), `RLIMIT_AS=512 MiB`, `RLIMIT_CPU=15s`, and hard per-call timeout.
++"""
++from __future__ import annotations
++
++import ast
++import copy
++import json
++import os
++import re
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++from pathlib import Path
++
++CALC_OPEN = "<calc>"
++CALC_CLOSE = "</calc>"
++CALC_RESULT_OPEN = "<calc_result>"
++CALC_RESULT_CLOSE = "</calc_result>"
++INTERNAL_CALC_NAMES = frozenset({"python_calc", "calc", "tax_lookup"})
++
++CALC_TOOL_SPEC = {
++    "name": "python_calc",
++    "description": (
++        "Persistent sandboxed Python REPL (variables, functions, and classes persist across calls in this turn; "
++        "final expression auto-prints). Pre-loaded: math, cmath, sqrt, isqrt, gcd, lcm, comb, perm, factorial, "
++        "Decimal, Fraction, statistics, itertools, collections, dataclasses, csv, date, timedelta; "
++        "`import sympy` for exact symbolic algebra/equations; `mem_db()` / `mem_sql(sql, tables)` for in-memory SQLite. "
++        "Use to verify multi-step math, query pasted data, or dry-run assert tests on code."
++    ),
++    "parameters": {
++        "type": "object",
++        "properties": {
++            "code": {
++                "type": "string",
++                "description": "Python snippet to execute in the persistent sandbox.",
++            }
++        },
++        "required": ["code"],
++    },
++}
++
++TAX_LOOKUP_TOOL_SPEC = {
++    "name": "tax_lookup",
++    "description": (
++        "Instant (<1ms) authoritative US Federal Tax & US GAAP rule/table lookup. Always call this before "
++        "computing IRS §1031 like-kind exchanges, S-Corp §1367 basis ordering, MACRS depreciation tables, "
++        "2026 brackets/AMT, §453/§1245 installment recapture, §199A QBI, §1091 wash sales, ASC 842/606, or filing deadlines."
++    ),
++    "parameters": {
++        "type": "object",
++        "properties": {
++            "topic": {
++                "type": "string",
++                "description": "Topic key: '1031', 'scorp_basis', 'macrs', 'brackets_2026', 'amt_2026', 'sec453', 'wash_sale', 'qbi', 'asc842', 'asc606', 'deadlines', or 'list'.",
++            }
++        },
++        "required": ["topic"],
++    },
++}
++
++MAX_CODE_CHARS = 16384
++MAX_OUTPUT_CHARS = 2048
++DEFAULT_TIMEOUT_S = 2.5
++DEFAULT_MAX_CALLS = 8
++
++ALLOWED_MODULES = frozenset({
++    "bisect",
++    "calendar",
++    "cmath",
++    "collections",
++    "copy",
++    "csv",
++    "dataclasses",
++    "datetime",
++    "decimal",
++    "enum",
++    "fractions",
++    "functools",
++    "heapq",
++    "io",
++    "itertools",
++    "json",
++    "math",
++    "mpmath",
++    "operator",
++    "random",
++    "re",
++    "statistics",
++    "string",
++    "sympy",
++    "typing",
++})
++
++BLOCKED_NAMES = frozenset({
++    "__import__",
++    "breakpoint",
++    "compile",
++    "delattr",
++    "dir",
++    "eval",
++    "exec",
++    "getattr",
++    "globals",
++    "help",
++    "input",
++    "locals",
++    "memoryview",
++    "object",
++    "open",
++    "setattr",
++    "super",
++    "type",
++    "vars",
++})
++
++CALC_HINT = (
++    "Mid-thought Python calculator: while thinking, write <calc>code</calc> to run persistent sandboxed Python "
++    "(math/Decimal/Fraction/sympy/mem_sql/tax_lookup available; classes & assert tests supported; "
++    "variables persist across calls; final expression auto-prints)."
++)
++
++_CALC_RE = re.compile(r"<calc>(.*?)</calc>", re.DOTALL)
++_FENCE_RE = re.compile(r"^\s*```(?:\w+)?\s*\n(.*?)\n```\s*$", re.DOTALL)
++
++_BASALT_ROOT = str(Path(__file__).resolve().parent.parent)
++_EXTRA_SYMPY_SITE = "/home/jeffrey-watts/vllm-env/lib/python3.12/site-packages"
++
++# Persistent per-request REPL worker executed inside `python3 -I -S` with minimal env.
++_PERSISTENT_WORKER = r"""
++import bisect, calendar, cmath, collections, contextlib, copy, csv, dataclasses, datetime, decimal
++import enum, fractions, functools, heapq, importlib, io, itertools, json, math, operator, os, random, re
++import resource, sqlite3, statistics, string, sys, typing
++
++_BASALT_ROOT = os.environ.get("CALC_BASALT_ROOT", "")
++_SYMPY_SITE = os.environ.get("CALC_SYMPY_SITE", "")
++if _BASALT_ROOT and _BASALT_ROOT not in sys.path:
++    sys.path.insert(0, _BASALT_ROOT)
++from serve.tax_lookup import tax_lookup as _tax_lookup
++
++# Remove basalt root after loading tax_lookup so user snippets cannot import arbitrary serve.* modules.
++if _BASALT_ROOT in sys.path:
++    sys.path.remove(_BASALT_ROOT)
++
++try:
++    resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
++except Exception:
++    pass
++try:
++    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
++except Exception:
++    pass
++try:
++    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
++except Exception:
++    pass
++
++_ALLOWED_STD = {
++    "bisect": bisect,
++    "calendar": calendar,
++    "cmath": cmath,
++    "collections": collections,
++    "copy": copy,
++    "csv": csv,
++    "dataclasses": dataclasses,
++    "datetime": datetime,
++    "decimal": decimal,
++    "enum": enum,
++    "fractions": fractions,
++    "functools": functools,
++    "heapq": heapq,
++    "io": io,
++    "itertools": itertools,
++    "json": json,
++    "math": math,
++    "operator": operator,
++    "random": random,
++    "re": re,
++    "statistics": statistics,
++    "string": string,
++    "typing": typing,
++}
++_LAZY_MATH = {"sympy", "mpmath"}
++_REAL_IMPORT = __import__
++
++def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
++    if level != 0:
++        raise ImportError("relative imports are not allowed")
++    root = name.split(".")[0]
++    if root in _ALLOWED_STD:
++        return _ALLOWED_STD[root]
++    if root in _LAZY_MATH:
++        if _SYMPY_SITE and _SYMPY_SITE not in sys.path and os.path.isdir(_SYMPY_SITE):
++            sys.path.append(_SYMPY_SITE)
++            importlib.invalidate_caches()
++        return _REAL_IMPORT(name, globals, locals, fromlist, 0)
++    raise ImportError(f"module {name!r} is not allowed in calc sandbox")
++
++def _mem_db():
++    return sqlite3.connect(":memory:")
++
++def _mem_sql(sql, tables=None):
++    con = sqlite3.connect(":memory:")
++    try:
++        cur = con.cursor()
++        if isinstance(tables, dict):
++            for tname, rows in tables.items():
++                if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(tname)):
++                    raise ValueError(f"invalid table name: {tname!r}")
++                rows = list(rows or [])
++                if not rows:
++                    continue
++                if isinstance(rows[0], dict):
++                    cols = [str(c) for c in rows[0].keys()]
++                    for c in cols:
++                        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", c):
++                            raise ValueError(f"invalid column name: {c!r}")
++                    col_defs = ", ".join(f'"{c}"' for c in cols)
++                    cur.execute(f'CREATE TABLE "{tname}" ({col_defs})')
++                    qs = ", ".join("?" for _ in cols)
++                    cur.executemany(
++                        f'INSERT INTO "{tname}" ({col_defs}) VALUES ({qs})',
++                        [[r.get(c) for c in cols] for r in rows],
++                    )
++        cur.execute(sql)
++        return cur.fetchall()
++    finally:
++        con.close()
++
++_SAFE_BUILTINS = {
++    "abs": abs,
++    "all": all,
++    "any": any,
++    "bin": bin,
++    "bool": bool,
++    "bytes": bytes,
++    "callable": callable,
++    "chr": chr,
++    "classmethod": classmethod,
++    "complex": complex,
++    "dict": dict,
++    "divmod": divmod,
++    "enumerate": enumerate,
++    "filter": filter,
++    "float": float,
++    "format": format,
++    "frozenset": frozenset,
++    "hasattr": hasattr,
++    "hash": hash,
++    "hex": hex,
++    "id": id,
++    "int": int,
++    "isinstance": isinstance,
++    "issubclass": issubclass,
++    "iter": iter,
++    "len": len,
++    "list": list,
++    "map": map,
++    "max": max,
++    "min": min,
++    "next": next,
++    "oct": oct,
++    "ord": ord,
++    "pow": pow,
++    "print": print,
++    "property": property,
++    "range": range,
++    "repr": repr,
++    "reversed": reversed,
++    "round": round,
++    "set": set,
++    "slice": slice,
++    "sorted": sorted,
++    "staticmethod": staticmethod,
++    "str": str,
++    "sum": sum,
++    "tuple": tuple,
++    "zip": zip,
++    "__build_class__": __build_class__,
++    "__import__": _safe_import,
++    "ArithmeticError": ArithmeticError,
++    "AssertionError": AssertionError,
++    "AttributeError": AttributeError,
++    "Exception": Exception,
++    "ImportError": ImportError,
++    "IndexError": IndexError,
++    "KeyError": KeyError,
++    "NotImplementedError": NotImplementedError,
++    "OverflowError": OverflowError,
++    "RuntimeError": RuntimeError,
++    "StopIteration": StopIteration,
++    "TypeError": TypeError,
++    "ValueError": ValueError,
++    "ZeroDivisionError": ZeroDivisionError,
++}
++
++_NS = {
++    "__builtins__": _SAFE_BUILTINS,
++    "__name__": "__calc__",
++    "tax_lookup": _tax_lookup,
++    "mem_db": _mem_db,
++    "mem_sql": _mem_sql,
++    "Decimal": decimal.Decimal,
++    "ROUND_HALF_UP": decimal.ROUND_HALF_UP,
++    "ROUND_HALF_EVEN": decimal.ROUND_HALF_EVEN,
++    "ROUND_DOWN": decimal.ROUND_DOWN,
++    "ROUND_UP": decimal.ROUND_UP,
++    "getcontext": decimal.getcontext,
++    "Fraction": fractions.Fraction,
++    "date": datetime.date,
++    "datetime": datetime.datetime,
++    "timedelta": datetime.timedelta,
++    "dataclass": dataclasses.dataclass,
++    "field": dataclasses.field,
++    "bisect": bisect,
++    "calendar": calendar,
++    "cmath": cmath,
++    "collections": collections,
++    "Counter": collections.Counter,
++    "defaultdict": collections.defaultdict,
++    "deque": collections.deque,
++    "copy": copy,
++    "csv": csv,
++    "dataclasses": dataclasses,
++    "decimal": decimal,
++    "enum": enum,
++    "fractions": fractions,
++    "functools": functools,
++    "lru_cache": functools.lru_cache,
++    "heapq": heapq,
++    "io": io,
++    "StringIO": io.StringIO,
++    "itertools": itertools,
++    "json": json,
++    "math": math,
++    "operator": operator,
++    "random": random,
++    "re": re,
++    "statistics": statistics,
++    "string": string,
++    "typing": typing,
++    "Any": typing.Any,
++    "Dict": typing.Dict,
++    "List": typing.List,
++    "Optional": typing.Optional,
++    "Set": typing.Set,
++    "Tuple": typing.Tuple,
++    # Common math functions pre-imported directly for zero-friction math expressions
++    "sqrt": math.sqrt,
++    "isqrt": math.isqrt,
++    "gcd": math.gcd,
++    "lcm": math.lcm,
++    "comb": math.comb,
++    "perm": math.perm,
++    "factorial": math.factorial,
++    "pi": math.pi,
++    "e": math.e,
++    "inf": math.inf,
++    "sin": math.sin,
++    "cos": math.cos,
++    "tan": math.tan,
++    "asin": math.asin,
++    "acos": math.acos,
++    "atan": math.atan,
++    "atan2": math.atan2,
++    "hypot": math.hypot,
++    "log": math.log,
++    "log2": math.log2,
++    "log10": math.log10,
++    "exp": math.exp,
++    "floor": math.floor,
++    "ceil": math.ceil,
++    "fabs": math.fabs,
++    "degrees": math.degrees,
++    "radians": math.radians,
++    "prod": math.prod,
++    "dist": math.dist,
++}
++
++for raw_line in sys.stdin:
++    raw_line = raw_line.strip()
++    if not raw_line:
++        continue
++    try:
++        req = json.loads(raw_line)
++        code = req.get("code", "")
++    except Exception as exc:
++        sys.stdout.write(json.dumps({"out": f"ERROR: bad protocol: {exc}"}) + "\n")
++        sys.stdout.flush()
++        continue
++    buf = io.StringIO()
++    try:
++        compiled = compile(code, "<calc>", "exec")
++        with contextlib.redirect_stdout(buf):
++            exec(compiled, _NS, _NS)
++        out = buf.getvalue()
++    except BaseException as exc:
++        out = buf.getvalue()
++        if out and not out.endswith("\n"):
++            out += "\n"
++        out += f"ERROR: {type(exc).__name__}: {exc}"
++    sys.stdout.write(json.dumps({"out": out}) + "\n")
++    sys.stdout.flush()
++"""
++
++
++def extract_calc_block(text: str) -> str | None:
++    """Return the code inside the last complete `<calc>...</calc>` block in `text`, or None."""
++    matches = list(_CALC_RE.finditer(text))
++    if not matches:
++        return None
++    return matches[-1].group(1)
++
++
++def _strip_fences(code: str) -> str:
++    s = code.strip()
++    m = _FENCE_RE.match(s)
++    return m.group(1).strip() if m else s
++
++
++def _validate_and_prepare(code: str) -> tuple[str | None, str | None]:
++    """Validate `code` against the AST sandbox allowlist and auto-print a trailing expression.
++    Returns `(prepared_source, error_message)` — exactly one is non-None.
++    """
++    src = _strip_fences(code)
++    if not src:
++        return None, "ERROR: empty calc block"
++    if len(src) > MAX_CODE_CHARS:
++        return None, f"ERROR: code too long ({len(src)} > {MAX_CODE_CHARS} chars)"
++    try:
++        tree = ast.parse(src, filename="<calc>", mode="exec")
++    except SyntaxError as exc:
++        return None, f"ERROR: SyntaxError: {exc.msg} (line {exc.lineno})"
++
++    for node in ast.walk(tree):
++        if isinstance(node, ast.Import):
++            for alias in node.names:
++                root = alias.name.split(".")[0]
++                if root not in ALLOWED_MODULES:
++                    return None, f"ERROR: import of {alias.name!r} is not allowed"
++        elif isinstance(node, ast.ImportFrom):
++            root = (node.module or "").split(".")[0]
++            if node.level != 0 or root not in ALLOWED_MODULES:
++                return None, f"ERROR: import from {node.module!r} is not allowed"
++        elif isinstance(node, ast.Attribute):
++            # Allow normal private fields like `self._lots` for class self-testing,
++            # while strictly blocking ALL dunder attribute escapes (`__class__`, `__globals__`, etc.).
++            if node.attr.startswith("__"):
++                return None, f"ERROR: attribute access {node.attr!r} is not allowed"
++        elif isinstance(node, ast.Name):
++            if node.id in BLOCKED_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
++                return None, f"ERROR: name {node.id!r} is not allowed"
++
++    # Auto-print final bare expression (REPL ergonomics), unless it's already a print(...) call.
++    if tree.body and isinstance(tree.body[-1], ast.Expr):
++        last_expr = tree.body[-1].value
++        is_print = (
++            isinstance(last_expr, ast.Call)
++            and isinstance(last_expr.func, ast.Name)
++            and last_expr.func.id == "print"
++        )
++        if not is_print:
++            assign = ast.Assign(
++                targets=[ast.Name(id="_calc_out", ctx=ast.Store())],
++                value=last_expr,
++            )
++            printer = ast.If(
++                test=ast.Compare(
++                    left=ast.Name(id="_calc_out", ctx=ast.Load()),
++                    ops=[ast.IsNot()],
++                    comparators=[ast.Constant(value=None)],
++                ),
++                body=[
++                    ast.Expr(
++                        value=ast.Call(
++                            func=ast.Name(id="print", ctx=ast.Load()),
++                            args=[ast.Name(id="_calc_out", ctx=ast.Load())],
++                            keywords=[],
++                        )
++                    )
++                ],
++                orelse=[],
++            )
++            tree.body[-1:] = [assign, printer]
++            ast.fix_missing_locations(tree)
++
++    return ast.unparse(tree), None
++
++
++def _clip_output(out: str) -> str:
++    s = (out or "").strip()
++    if not s:
++        return "(no output)"
++    if len(s) > MAX_OUTPUT_CHARS:
++        return s[: MAX_OUTPUT_CHARS - 16].rstrip() + "\n... [truncated]"
++    return s
++
++
++class CalcSession:
++    """Persistent per-request sandboxed Python REPL.
++
++    Variables, functions, and classes persist across calls within one request (~1-2ms per follow-up call),
++    and the isolated subprocess is terminated cleanly when `close()` is called.
++    """
++
++    def __init__(self, *, timeout_s: float = DEFAULT_TIMEOUT_S):
++        self.timeout_s = timeout_s
++        self._proc: subprocess.Popen | None = None
++
++    def _ensure_proc(self) -> subprocess.Popen:
++        if self._proc is None or self._proc.poll() is not None:
++            child_env = {
++                "CALC_BASALT_ROOT": _BASALT_ROOT,
++                "CALC_SYMPY_SITE": _EXTRA_SYMPY_SITE if os.path.isdir(_EXTRA_SYMPY_SITE) else "",
++            }
++            self._proc = subprocess.Popen(
++                [sys.executable, "-I", "-S", "-c", _PERSISTENT_WORKER],
++                stdin=subprocess.PIPE,
++                stdout=subprocess.PIPE,
++                stderr=subprocess.PIPE,
++                text=True,
++                cwd=tempfile.gettempdir(),
++                env=child_env,
++                bufsize=1,
++            )
++        return self._proc
++
++    def run(self, code: str, *, timeout_s: float | None = None) -> tuple[str, float]:
++        t0 = time.perf_counter()
++        limit = self.timeout_s if timeout_s is None else timeout_s
++        prepared, err = _validate_and_prepare(code)
++        if err is not None:
++            return err, (time.perf_counter() - t0) * 1000.0
++        assert prepared is not None
++
++        proc = self._ensure_proc()
++        assert proc.stdin is not None and proc.stdout is not None
++        try:
++            proc.stdin.write(json.dumps({"code": prepared}) + "\n")
++            proc.stdin.flush()
++        except Exception as exc:  # noqa: BLE001
++            self.close()
++            return f"ERROR: sandbox pipe failed: {exc}", (time.perf_counter() - t0) * 1000.0
++
++        line_box: list[str] = []
++
++        def _reader() -> None:
++            try:
++                line_box.append(proc.stdout.readline())
++            except Exception:
++                pass
++
++        rd = threading.Thread(target=_reader, daemon=True)
++        rd.start()
++        rd.join(timeout=limit)
++        if rd.is_alive():
++            self.close()
++            return f"ERROR: timeout after {limit:.1f}s", (time.perf_counter() - t0) * 1000.0
++
++        raw = line_box[0] if line_box else ""
++        if not raw:
++            err_text = ""
++            try:
++                if proc.stderr is not None:
++                    err_text = proc.stderr.read().strip()
++            except Exception:
++                pass
++            rc = proc.poll()
++            self.close()
++            msg = f"ERROR: {err_text}" if err_text else f"ERROR: worker exited (code {rc})"
++            return _clip_output(msg), (time.perf_counter() - t0) * 1000.0
++
++        try:
++            payload = json.loads(raw)
++            out = str(payload.get("out", ""))
++        except Exception:
++            out = raw
++        return _clip_output(out), (time.perf_counter() - t0) * 1000.0
++
++    def close(self) -> None:
++        proc = self._proc
++        self._proc = None
++        if proc is None:
++            return
++        for pipe in (proc.stdin, proc.stdout, proc.stderr):
++            try:
++                if pipe:
++                    pipe.close()
++            except Exception:
++                pass
++        try:
++            proc.kill()
++        except Exception:
++            pass
++        try:
++            proc.wait(timeout=1.0)
++        except Exception:
++            pass
++
++
++def run_calc(code: str, *, timeout_s: float = DEFAULT_TIMEOUT_S) -> tuple[str, float]:
++    """One-shot sandboxed Python execution convenience helper."""
++    sess = CalcSession(timeout_s=timeout_s)
++    try:
++        return sess.run(code, timeout_s=timeout_s)
++    finally:
++        sess.close()
++
++
++def format_calc_result(output: str) -> str:
++    return f"\n{CALC_RESULT_OPEN}\n{output}\n{CALC_RESULT_CLOSE}\n"
++
++
++def extract_tool_calc_code(arguments) -> str:
++    """Extract Python code or lookup topic string from a tool_call `arguments` dict or JSON string."""
++    if isinstance(arguments, dict):
++        for key in ("code", "topic", "expression", "expr", "script", "python", "query", "input"):
++            val = arguments.get(key)
++            if isinstance(val, str) and val.strip():
++                return val
++        for val in arguments.values():
++            if isinstance(val, str) and val.strip():
++                return val
++        return ""
++    raw = str(arguments or "").strip()
++    if not raw:
++        return ""
++    try:
++        parsed = json.loads(raw)
++        if isinstance(parsed, dict):
++            return extract_tool_calc_code(parsed)
++        if isinstance(parsed, str):
++            return parsed
++    except Exception:
++        pass
++    return raw
++
++
++def format_inkling2_tool_result(tool_name: str, output: str) -> str:
++    """Format a native Inkling-2 `<|message_tool|>` block for seamless KV continuation."""
++    return f"<|message_tool|>{tool_name}<|content_text|>{output}<|end_message|>"
++
++
++def inject_calc_hint(messages: list[dict]) -> list[dict]:
++    """Return a copy of `messages` with `CALC_HINT` added to the system prompt (idempotent)."""
++    msgs = list(messages)
++    for idx, msg in enumerate(msgs):
++        if msg.get("role") == "system":
++            content = msg.get("content")
++            if isinstance(content, str):
++                if CALC_HINT in content:
++                    return msgs
++                m2 = dict(msg)
++                m2["content"] = (content.rstrip() + "\n\n" + CALC_HINT) if content.strip() else CALC_HINT
++                msgs[idx] = m2
++                return msgs
++            if isinstance(content, list):
++                if any(isinstance(p, dict) and p.get("type") == "text" and CALC_HINT in (p.get("text") or "")
++                       for p in content):
++                    return msgs
++                m2 = copy.deepcopy(msg)
++                m2["content"].append({"type": "text", "text": "\n\n" + CALC_HINT})
++                msgs[idx] = m2
++                return msgs
++    return [{"role": "system", "content": CALC_HINT}] + msgs
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/config.py /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/config.py
+--- /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/config.py	2026-11-25 14:26:03.363973902 -0500
++++ /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/config.py	2026-11-29 10:53:08.437900998 -0500
+@@ -18,13 +18,13 @@
+ 
+ MIN_SLOT_CONTEXT = 256          # the least context a slot is given when --max-context is shared
+ CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
+-PARALLEL_MAX = 16                           # the engine's batch slots
++PARALLEL_MAX = 32                           # the engine's batch slots
+ CONFIG_PATHS = ("model", "tokenizer", "image-dir")       # relative to the config file
+ # a model entry's own, and what it may also inherit from the top-level "engine"; other server options are the server's
+ ENTRY_OPTIONS = frozenset({"model", "alias"})
+ MODEL_OPTIONS = frozenset({
+     "gpu", "vision", "parallel", "slot-full-context", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
+-    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
++    "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "python-calc", "python-calc-max-calls", "temperature", "top-p", "top-k", "min-p",
+     "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
+ GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
+ 
+@@ -521,6 +521,14 @@
+     return n
+ 
+ 
++def python_calc_mode(text: str) -> str:
++    """argparse type: mid-thought Python calculator mode (off, tag, or auto)."""
++    val = str(text).strip().lower()
++    if val not in ("off", "tag", "auto"):
++        raise argparse.ArgumentTypeError(f"expected off, tag, or auto, not {text!r}")
++    return val
++
++
+ def video_tokens(text: str) -> int:
+     """argparse type: a video's token budget, a whole number from 64 to 65536."""
+     try:
+@@ -641,4 +649,9 @@
+                     help="output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at "
+                          "least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget "
+                          "of 0 opts out")
++    ap.add_argument("--python-calc", choices=("off", "tag", "auto"), default="off",
++                    help="mid-thought sandboxed Python calculator (<calc>...</calc>): off (default), tag (execute "
++                         "when emitted without altering prompts), or auto (also hint requests that pass no tools)")
++    ap.add_argument("--python-calc-max-calls", type=int, default=8, metavar="N",
++                    help="maximum mid-thought <calc> executions per request (default 8)")
+     return ap
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/handler.py /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/handler.py
+--- /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/handler.py	2026-11-23 14:19:52.506419352 -0500
++++ /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/handler.py	2026-11-29 10:51:59.961270021 -0500
+@@ -720,7 +720,7 @@
+             self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
+             stop_strings(req)                                 # likewise a bad stop
+             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+-                                                 image_access=self._image_access())
++                                                 image_access=self._image_access(), req=req)
+             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
+             cancel = self._client_cancel()
+             chunks = primed(openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+@@ -877,7 +877,7 @@
+             self.svc.load()
+             try:
+                 ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
+-                                                     image_access=self._image_access())
++                                                     image_access=self._image_access(), req=req)
+             except ResponsesError:
+                 raise
+             except ValueError as e:                          # too long for the context, or an image without vision
+@@ -935,7 +935,7 @@
+             self._take_turn(bool(req.get("stream")))
+             self.svc.load()
+             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
+-                                                 image_access=self._image_access())
++                                                 image_access=self._image_access(), req=req)
+             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
+             cancel = self._client_cancel()
+             events = primed(anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/server.py /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/server.py
+--- /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/server.py	2026-11-23 14:19:52.507032505 -0500
++++ /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/server.py	2026-11-29 10:51:57.601174367 -0500
+@@ -306,6 +306,8 @@
+     svc.answer_room = a.answer_room
+     svc.reasoning_effort = a.reasoning_effort
+     svc.thinking_loop_tokens = a.thinking_loop_tokens
++    svc.python_calc = a.python_calc
++    svc.python_calc_max_calls = a.python_calc_max_calls
+     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
+     svc.gpu_index = svc.gpu_indices[0]
+     if multi:
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/service.py /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/service.py
+--- /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/service.py	2026-11-23 14:19:52.507419369 -0500
++++ /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/service.py	2026-11-29 12:26:07.142104614 -0500
+@@ -5,6 +5,7 @@
+ import contextlib
+ import ctypes
+ import inspect
++import json
+ import subprocess
+ import threading
+ import time
+@@ -27,6 +28,19 @@
+ from serve.api.grammar import grammar_spec, unenforced
+ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
+ from serve.config import GRAMMAR_DEFAULT
++from serve.calc import (
++    CALC_TOOL_SPEC,
++    CalcSession,
++    DEFAULT_MAX_CALLS,
++    INTERNAL_CALC_NAMES,
++    TAX_LOOKUP_TOOL_SPEC,
++    extract_calc_block,
++    extract_tool_calc_code,
++    format_calc_result,
++    format_inkling2_tool_result,
++    inject_calc_hint,
++)
++from serve.tax_lookup import tax_lookup as run_tax_lookup
+ 
+ 
+ def available_ram_mib() -> int | None:
+@@ -158,6 +172,8 @@
+         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
+         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
+         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
++        self.python_calc: str = "off"                    # mid-thought <calc>...</calc>: off | tag | auto
++        self.python_calc_max_calls: int = DEFAULT_MAX_CALLS
+         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
+         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
+ 
+@@ -212,6 +228,31 @@
+             return room
+         return budget
+ 
++    def calc_mode_for(self, req) -> str:
++        """Effective mid-thought Python calculator mode for `req`: 'off', 'tag', or 'auto'."""
++        val = req.get("python_calc") if isinstance(req, dict) else None
++        if val is None:
++            return self.python_calc
++        if val is False or val == "off":
++            return "off"
++        if val is True or val == "auto":
++            return "auto"
++        if val == "tag":
++            return "tag"
++        return self.python_calc
++
++    def calc_hint_enabled(self, req, tools, thinking: bool) -> bool:
++        """Whether to inject the mid-thought `<calc>` hint into the prompt."""
++        if not thinking:
++            return False
++        req_val = req.get("python_calc") if isinstance(req, dict) else None
++        if req_val is False or req_val in ("off", "tag"):
++            return False
++        if req_val is True or req_val == "auto":
++            return True
++        # In server-level "auto", only hint requests that do not bring their own tools (preserves agent KV caches).
++        return self.python_calc == "auto" and not tools
++
+     def _vision_down(self) -> bool:
+         return self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()
+ 
+@@ -1040,13 +1081,27 @@
+         if not state.startswith("on"):
+             _refuse_images("this server cannot read video: " + state[4:].strip())
+ 
+-    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
++    def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None, req=None):
+         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
+         `force` (frontend.forced_call): the opening of the call the reply must make.  Without thinking it ends the
+         prompt; with thinking, run() writes it once the thinking is over.  `image_access`: what this request's
+         connection may name as an image; without one, the remote policy."""
+         self.embeddings.path = None
+         kwargs = self.thinking_kwargs(kwargs)
++        thinking = kwargs.get("enable_thinking", True) is not False
++        if self.calc_hint_enabled(req, tools, thinking):
++            has_fmt = isinstance(req, dict) and bool(req.get("response_format"))
++            if self.dialect.name == "inkling2" and not has_fmt:
++                existing = {t.get("name") for t in (tools or []) if isinstance(t, dict)}
++                add = []
++                if "python_calc" not in existing:
++                    add.append(CALC_TOOL_SPEC)
++                if "tax_lookup" not in existing:
++                    add.append(TAX_LOOKUP_TOOL_SPEC)
++                if add:
++                    tools = list(tools or []) + add
++            else:
++                messages = inject_calc_hint(messages)
+         try:
+             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
+         except BaseException:
+@@ -1422,6 +1477,16 @@
+                     closed_early = False                # the thinking was already closed once
+                     pt_settled = False                  # the engine's PT line was applied to the total cap
+                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
++                    calc_on = self.calc_mode_for(budget_req) != "off"
++                    calc_max = max(1, int(self.python_calc_max_calls or DEFAULT_MAX_CALLS))
++                    calc_calls = 0
++                    calc_buf = ""
++                    client_tool_names = {t.get("name") for t in (tools or []) if isinstance(t, dict) and t.get("name")}
++                    native_calc_on = calc_on and self.dialect.name == "inkling2"
++                    pending_calcs: list[tuple[str, str]] = []
++                    suppressed_call_ids: set[str] = set()
++                    calc_limit_warned = False
++                    calc_session: CalcSession | None = None
+                     for ev in opening:
+                         yield "event", ev
+                     while True:
+@@ -1436,9 +1501,10 @@
+                             budget = self.answer_budget(budget_req, max_new, budget)
+                             budget_ready = True
+                         cap = max_new - n
+-                        capped = bool(budget) and parser.state == "reasoning" and budget - thought < cap
++                        used_for_budget = max(thought, n) if calc_calls else thought
++                        capped = bool(budget) and parser.state == "reasoning" and budget - used_for_budget < cap
+                         if capped:
+-                            cap = max(1, budget - thought)
++                            cap = max(1, budget - used_for_budget)
+                         gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
+                                                    session=session, **more) if emb \
+                             else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
+@@ -1450,6 +1516,8 @@
+                         resumed = False                 # stopped for answer now, but not at a point to close: go on
+                         ended_thinking = False          # the turn ended inside the thinking
+                         opens = False                   # the thinking is over: write the forced call's opening
++                        calc_code = None                # mid-thought <calc>...</calc> snippet to run and inject
++                        native_calcs: list[tuple[str, str]] = []   # native Inkling2 python_calc tool calls to run
+                         try:
+                             # a held-back tool argument can leave the stream silent for long: ping after a quiet spell
+                             last_out = time.monotonic()
+@@ -1475,6 +1543,12 @@
+                                     continue
+                                 n += 1
+                                 if t in self.stop_ids:
++                                    if native_calc_on and pending_calcs and not calc_limit_warned:
++                                        raw_ids.append(t)
++                                        seg.append(t)
++                                        native_calcs = list(pending_calcs)
++                                        pending_calcs.clear()
++                                        break
+                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
+                                             and not detok.pending()):
+                                         n -= 1              # the end token is not part of the reply
+@@ -1495,6 +1569,22 @@
+                                 tail = (tail + piece)[-2:]
+                                 state0 = parser.state
+                                 evs = cut(parser.feed(piece))
++                                if native_calc_on and evs:
++                                    visible_evs = []
++                                    for ev in evs:
++                                        if (ev.kind == "tool_start" and ev.call.name in INTERNAL_CALC_NAMES
++                                                and ev.call.name not in client_tool_names):
++                                            suppressed_call_ids.add(ev.call.id)
++                                            continue
++                                        if ev.kind in ("tool_args", "tool_delta") and ev.call.id in suppressed_call_ids:
++                                            continue
++                                        if (ev.kind == "tool_call" and ev.call.name in INTERNAL_CALC_NAMES
++                                                and ev.call.name not in client_tool_names):
++                                            suppressed_call_ids.discard(ev.call.id)
++                                            pending_calcs.append((ev.call.name, extract_tool_calc_code(ev.call.arguments)))
++                                            continue
++                                        visible_evs.append(ev)
++                                    evs = visible_evs
+                                 if lp_channels is not None:
+                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
+                                     for item in lp_channels.token(lp, state0, parser.state, evs):
+@@ -1526,10 +1616,23 @@
+                                     break
+                                 if budget and parser.state == "reasoning":
+                                     thought += 1
++                                    used_budget = max(thought, n) if calc_calls else thought
+                                     # only at a clean point: no held tag or split character
+-                                    if thought >= budget and not parser.buf and not detok.pending():
++                                    if used_budget >= budget and not parser.buf and not detok.pending():
+                                         wrap = True
+                                         break
++                                if calc_on and parser.state == "reasoning" and calc_calls < calc_max:
++                                    for ev in evs:
++                                        if ev.kind == "reasoning":
++                                            calc_buf += ev.text
++                                    if "</calc>" in calc_buf and not parser.buf and not detok.pending():
++                                        found_code = extract_calc_block(calc_buf)
++                                        if found_code is not None:
++                                            calc_code = found_code
++                                            calc_buf = ""
++                                            break
++                                elif calc_buf and parser.state != "reasoning":
++                                    calc_buf = ""
+                                 if live is not None:
+                                     live.state = "thinking" if parser.state == "reasoning" else "answering"
+                                     if live.answer_now.is_set() and parser.state == "reasoning":
+@@ -1593,7 +1696,8 @@
+                                 with self.status_lock:
+                                     st["prompt_ms"] = prompt_ms0
+                         if drained and capped and not wrap and n - n_pass0 >= cap and n < max_new and not cancel.is_set():
+-                            if parser.state == "reasoning" and thought >= budget and not parser.buf and not detok.pending():
++                            used_budget = max(thought, n) if calc_calls else thought
++                            if parser.state == "reasoning" and used_budget >= budget and not parser.buf and not detok.pending():
+                                 wrap = True             # the budget's last token: close the thinking
+                             else:                       # a split tag or character, or the thinking ended on it
+                                 resumed = True
+@@ -1602,10 +1706,45 @@
+                                 wrap = asked = True
+                             else:                       # a split tag or character, or the thinking ended meanwhile
+                                 resumed = True
+-                        if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
++                        if not (wrap or opens or ended_thinking or resumed or calc_code is not None or native_calcs) or cancel.is_set():
+                             break
+-                        # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
+-                        # one, so the engine keeps its prefix
++                        if native_calcs:
++                            tool_blocks = []
++                            note_lines = []
++                            for cname, code in native_calcs:
++                                if calc_calls < calc_max:
++                                    if cname == "tax_lookup":
++                                        t_lk = time.perf_counter()
++                                        calc_out = json.dumps(run_tax_lookup(code), ensure_ascii=False)
++                                        calc_ms = (time.perf_counter() - t_lk) * 1000.0
++                                    else:
++                                        if calc_session is None:
++                                            calc_session = CalcSession()
++                                        calc_out, calc_ms = calc_session.run(code)
++                                    calc_calls += 1
++                                    preview = calc_out.replace("\n", " ")[:90]
++                                    print(f"[server] native calc #{calc_calls} ({cname}): {preview!r} ({calc_ms:.0f}ms)", flush=True)
++                                else:
++                                    calc_out = "ERROR: maximum calculator calls reached. Provide your final answer directly now."
++                                    calc_limit_warned = True
++                                    print(f"[server] native calc limit reached ({calc_max}), nudging final answer", flush=True)
++                                tool_blocks.append(format_inkling2_tool_result(cname, calc_out))
++                                snippet = code.strip().replace("\n", "; ")[:120]
++                                note_lines.append(f"\n[{cname}] {snippet} => {calc_out[:240]}\n")
++                            extra = self.tok.encode("".join(tool_blocks), parse_special=True)
++                            if max_new - n - len(extra) < 1:
++                                break
++                            n += len(extra)
++                            raw_ids.extend(extra)
++                            for line in note_lines:
++                                yield "event", Event("reasoning", line)
++                            detok = Detokenizer(self.tok)
++                            parser = self.dialect.parser(thinking, tools, stream_tools=True)
++                            tail = ""
++                            prompt = prompt + seg + extra
++                            continue
++                        # budget reached, mid-thought calc, or turn ended in thinking: inject tokens and continue;
++                        # the next prompt extends this one, so the engine keeps its prefix
+                         if ended_thinking:
+                             closed_early = True
+                             extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
+@@ -1616,8 +1755,12 @@
+                             print("[server] the model ended while thinking, closing it for an answer", flush=True)
+                         elif wrap:
+                             budget = None
+-                            extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
++                            close_text = self.dialect.reasoning_close + (force or "")
++                            if self.dialect.name == "inkling2" and not force and not client_tool_names:
++                                close_text += "<|message_model|><|content_text|>"
++                            extra = self.tok.encode(close_text, parse_special=True)
+                             force = None
++                            calc_limit_warned = True    # no more internal calc loops after thinking budget is spent
+                             if max_new - n - len(extra) < 1:
+                                 break                   # no room to answer: "length"
+                             if asked:
+@@ -1626,6 +1769,16 @@
+                                 print(f"[server] thinking repeated one token {run_n} times, ending it", flush=True)
+                             else:
+                                 print(f"[server] thinking budget reached ({thought} tokens), wrapping up", flush=True)
++                        elif calc_code is not None:
++                            if calc_session is None:
++                                calc_session = CalcSession()
++                            calc_out, calc_ms = calc_session.run(calc_code)
++                            calc_calls += 1
++                            preview = calc_out.replace("\n", " ")[:90]
++                            print(f"[server] mid-thought calc #{calc_calls}: {preview!r} ({calc_ms:.0f}ms)", flush=True)
++                            extra = self.tok.encode(format_calc_result(calc_out), parse_special=True)
++                            if max_new - n - len(extra) < 1:
++                                break                   # no room for calc result: "length"
+                         elif resumed:
+                             extra = []
+                         else:
+@@ -1639,7 +1792,10 @@
+                         for t in extra:
+                             n += 1
+                             raw_ids.append(t)
+-                            thinking_n += parser.state == "reasoning"
++                            if parser.state == "reasoning":
++                                thinking_n += 1
++                                if budget:
++                                    thought += 1
+                             state0 = parser.state
+                             evs = cut(parser.feed(detok.push(t)))
+                             if lp_channels is not None:       # written by the server: no entry of its own
+@@ -1663,6 +1819,8 @@
+                     finish = "disconnect"
+                     raise
+                 finally:
++                    if calc_session is not None:
++                        calc_session.close()
+                     # settle status and history under the fifo, before the next request sets its own
+                     with self.status_lock:
+                         if st.get("busy"):
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/tax_lookup.py /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/tax_lookup.py
+--- /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/tax_lookup.py	1969-12-31 19:00:00.000000000 -0500
++++ /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/tax_lookup.py	2026-11-29 12:26:03.925057535 -0500
+@@ -0,0 +1,209 @@
++"""Authoritative local US Federal Tax & GAAP reference tables and rule cards (<1ms, zero network).
++
++Exposed inside Basalt's Level 3 `python_calc` sandbox as `tax_lookup(topic)` so Inkling can
++verify IRS tables, depreciation rates, and notorious statutory trap rules mid-thought instead
++of relying on memory.
++"""
++from __future__ import annotations
++
++from typing import Any
++
++TAX_DB: dict[str, dict[str, Any]] = {
++    "brackets_2026": {
++        "title": "2026 Federal Income Tax Brackets & Standard Deduction (Rev. Proc. 2025-32 / OBBBA)",
++        "standard_deduction": {"Single": 16100, "MFJ": 32200, "HOH": 24150, "MFS": 16100},
++        "mfj_brackets": [
++            (24800, 0.10),
++            (100800, 0.12),
++            (211400, 0.22),
++            (403550, 0.24),
++            (512450, 0.32),
++            (768700, 0.35),
++            (None, 0.37),
++        ],
++        "single_brackets": [
++            (12400, 0.10),
++            (50400, 0.12),
++            (105700, 0.22),
++            (201775, 0.24),
++            (256225, 0.32),
++            (640600, 0.35),
++            (None, 0.37),
++        ],
++        "formula": "Progressive marginal tax: sum((min(taxable, cap) - prev_cap) * rate) for each bracket.",
++    },
++    "amt_2026": {
++        "title": "2026 Federal Individual AMT Parameters (IRC §55)",
++        "exemption": {"Single": 90100, "MFJ": 140200},
++        "phaseout_start": {"Single": 500000, "MFJ": 1000000},
++        "phaseout_rate": 0.25,
++        "rate_26_up_to": {"Single": 244500, "MFJ": 244500},
++        "rates": [0.26, 0.28],
++        "formula": "allowed_ex = max(0, ex - 0.25 * max(0, AMTI - phaseout_start)); AMT_base = max(0, AMTI - allowed_ex); TMT = 26%/28% on AMT_base; AMT = max(0, TMT - regular_tax).",
++    },
++    "1031": {
++        "title": "IRC §1031 Like-Kind Exchange Boot-Netting & Basis Rules (Treas. Reg. §1.1031(d)-2)",
++        "critical_rules": [
++            "1. Realized Gain = FMV_relinquished - Adjusted_Basis_relinquished - Selling_Costs (or Amount_Realized - Adjusted_Basis).",
++            "2. Asymmetric Boot-Netting Trap: Excess mortgage ASSUMED (debt_assumed > debt_relieved) offsets debt_relieved ONLY — it NEVER offsets cash boot or non-like-kind property RECEIVED!",
++            "3. Net Mortgage Boot Received = max(0, debt_relieved - debt_assumed - cash_paid).",
++            "4. Cash Boot Received = cash_received (CANNOT be reduced by excess mortgage assumed!).",
++            "5. Total Boot Received = cash_received + max(0, debt_relieved - debt_assumed - cash_paid) + FMV_non_like_kind_received.",
++            "6. Recognized Gain = min(max(0, Realized_Gain), Total_Boot_Received).",
++            "7. Deferred Gain = Realized_Gain - Recognized_Gain.",
++            "8. Replacement Property Basis (TWO EQUIVALENT CHECK FORMULAS — ALWAYS VERIFY BOTH MATCH!):",
++            "   Formula A (Shortcut): Replacement_Basis = FMV_replacement - Deferred_Gain",
++            "   Formula B (Carryover): Replacement_Basis = Adjusted_Basis_relinquished + Recognized_Gain + debt_assumed + cash_paid - debt_relieved - cash_received",
++        ],
++        "worked_check": "If Relinquished FMV=1400k, Basis=520k, DebtRel=300k; Replacement FMV=1500k, DebtAssumed=480k, CashRec=80k: Realized=880k; Boot=80k (excess 180k debt assumed cannot offset 80k cash!); Recognized=80k; Deferred=800k; Replacement_Basis = 1500k - 800k = 700k = 520k + 80k + 480k - 300k - 80k = 700k.",
++    },
++    "scorp_basis": {
++        "title": "S-Corporation Shareholder Stock & Debt Basis Ordering (IRC §1367(a), Treas. Reg. §1.1367-1(f))",
++        "ordering_steps": [
++            "Step 1 (Increases): Add separately & non-separately stated income PLUS tax-exempt income (restore previously reduced debt basis FIRST before increasing stock basis!).",
++            "Step 2 (Distributions): Subtract cash/property distributions from STOCK basis ONLY (distributions NEVER reduce debt basis). Excess distribution over stock basis = Capital Gain!",
++            "Step 3 (Nondeductible Expenses): Subtract nondeductible, non-capital expenses from remaining STOCK basis first, and if stock basis is $0, subtract them from DEBT (shareholder loan) basis BEFORE deducting ordinary losses (unless the shareholder explicitly elects Treas. Reg. §1.1367-1(g) to take losses first)!",
++            "Step 4 (Losses & Deductions): Subtract losses against remaining STOCK basis (to $0), then against remaining direct shareholder LOAN (debt) basis (to $0) AFTER Step 3 nondeductible expenses. Remaining loss is SUSPENDED indefinitely.",
++        ],
++        "key_trap": "Shareholder-guaranteed third-party bank loans do NOT create S-Corp debt basis — only bona fide direct loans from the shareholder to the S-Corp.",
++    },
++    "macrs": {
++        "title": "IRS MACRS GDS Depreciation Tables (IRC §168, Rev. Proc. 87-57 / Pub. 946)",
++        "mid_quarter_test": "If >40% of aggregate depreciable basis of personal property placed in service during the tax year (excluding §179 and real property) is placed in service in Q4, Mid-Quarter convention applies to ALL personal property placed in service that year!",
++        "half_year_pct": {
++            "3yr_200db": [33.33, 44.45, 14.81, 7.41],
++            "5yr_200db": [20.00, 32.00, 19.20, 11.52, 11.52, 5.76],
++            "7yr_200db": [14.29, 24.49, 17.49, 12.49, 8.93, 8.92, 8.93, 4.46],
++            "10yr_200db": [10.00, 18.00, 14.40, 11.52, 9.22, 7.37, 6.55, 6.55, 6.56, 6.55, 3.28],
++            "15yr_150db": [5.00, 9.50, 8.55, 7.70, 6.93, 6.23, 5.90, 5.90, 5.91, 5.90, 5.91, 5.90, 5.91, 5.90, 5.91, 2.95],
++        },
++        "mid_quarter_5yr_200db_pct": {
++            "Q1": [35.00, 26.00, 15.60, 11.01, 11.01, 1.38],
++            "Q2": [25.00, 30.00, 18.00, 11.37, 11.37, 4.26],
++            "Q3": [15.00, 34.00, 20.40, 12.24, 11.30, 7.06],
++            "Q4": [5.00, 38.00, 22.80, 13.68, 10.94, 9.58],
++        },
++        "mid_quarter_7yr_200db_pct": {
++            "Q1": [25.00, 21.43, 15.31, 10.93, 8.75, 8.74, 8.75, 1.09],
++            "Q2": [17.85, 23.47, 16.76, 11.97, 8.87, 8.87, 8.87, 3.34],
++            "Q3": [10.71, 25.51, 18.22, 13.02, 9.30, 8.85, 8.86, 5.53],
++            "Q4": [3.57, 27.55, 19.68, 14.06, 10.04, 8.73, 8.73, 7.64],
++        },
++        "real_property": "Mid-month convention, straight-line: 27.5 yrs residential rental, 39.0 yrs nonresidential commercial.",
++        "depreciation_ordering": "1. Sec. 179 (reduces basis first) -> 2. Bonus depreciation (on remaining basis) -> 3. Regular MACRS table % (on remaining basis).",
++    },
++    "sec453": {
++        "title": "IRC §453 Installment Sale & §453(i) / §1245 Depreciation Recapture",
++        "rules": [
++            "1. Total Realized Gain = Selling_Price - Selling_Expenses - Adjusted_Basis.",
++            "2. IRC §453(i) Trap: ALL §1245 (and §1250 excess) depreciation recapture = min(Accumulated_Depr, Total_Gain) MUST be recognized as Ordinary Income in Year 1 regardless of cash collected!",
++            "3. Adjusted Basis for Gross Profit = Original_Adjusted_Basis + Selling_Expenses + Sec1245_Recapture_Recognized.",
++            "4. Gross Profit (remaining §1231 gain) = Selling_Price - Adjusted_Basis_for_GP.",
++            "5. Contract Price = Selling_Price - Mortgages_Assumed_by_Buyer + max(0, Mortgages_Assumed - Adjusted_Basis_for_GP).",
++            "6. Gross Profit Ratio (GPR) = Gross_Profit / Contract_Price.",
++            "7. Year 1 §1231 Installment Gain = (Year1_Cash_Collected + Excess_Mortgage_over_Basis) * GPR.",
++            "8. Total Year 1 Recognized = Sec1245_Recapture + Year1_Sec1231_Installment_Gain.",
++        ],
++    },
++    "wash_sale": {
++        "title": "IRC §1091 Wash-Sale Rule (61-Day Window)",
++        "rules": [
++            "1. Applies ONLY to sales at a loss (proceeds < basis).",
++            "2. Window: 30 days BEFORE through 30 days AFTER loss sale date (abs((rep_date - sale_date).days) <= 30).",
++            "3. Partial replacement: if replacement lot has MORE shares than loss lot, SPLIT the replacement lot into washed shares + unwashed shares.",
++            "4. Basis add-back: disallowed_loss is added to the washed replacement lot's cost basis.",
++            "5. Holding-period tacking: new_acq_date = replacement_purchase_date - (sale_date - sold_lot_acq_date).",
++            "6. A replacement share can wash only ONE loss share (cannot be reused).",
++        ],
++    },
++    "qbi": {
++        "title": "IRC §199A Qualified Business Income (QBI) Deduction",
++        "rules": [
++            "1. Base QBI deduction = 20% of QBI, capped overall at 20% of (Taxable_Income - Net_Capital_Gain).",
++            "2. Above upper threshold: W-2/UBIA cap = max(50% * W2_wages, 25% * W2_wages + 2.5% * UBIA_qualified_property).",
++            "3. SSTB (law, accounting, health, consulting, financial): fully phased out above upper threshold; proportionally reduced inside phase-in range.",
++        ],
++    },
++    "asc842": {
++        "title": "US GAAP ASC 842 Lease Accounting",
++        "rules": [
++            "1. Initial Lease Liability = PV of remaining lease payments discounted at rate implicit in lease (or IBR).",
++            "2. Initial ROU Asset = Initial_Lease_Liability + Prepaid_Lease_Payments + Initial_Direct_Costs - Lease_Incentives_Received.",
++            "3. Operating Lease: single straight-line lease expense = Total_Undiscounted_Payments / Lease_Term; ROU amortization = Straight_Line_Expense - Interest_Accretion_on_Liability.",
++            "4. Finance Lease: separate Interest Expense (Liability * rate) + straight-line ROU Amortization.",
++        ],
++    },
++    "asc606": {
++        "title": "US GAAP ASC 606 Revenue Recognition (Standalone Selling Price Allocation)",
++        "rules": [
++            "1. Allocate total Transaction Price across distinct performance obligations proportionally by Standalone Selling Price (SSP): Allocated_i = Transaction_Price * (SSP_i / sum(SSP)).",
++            "2. Recognize point-in-time obligations on transfer of control; recognize over-time obligations (e.g., SaaS/support) ratably over service period.",
++        ],
++    },
++    "deadlines": {
++        "title": "Federal Tax Filing Deadlines & Statutory Clocks (IRC §7503)",
++        "calendar_year_due_dates": {
++            "Form 1065 (Partnership)": "March 15 (6-mo ext: Sept 15)",
++            "Form 1120-S (S-Corp)": "March 15 (6-mo ext: Sept 15)",
++            "Form 1040 (Individual)": "April 15 (6-mo ext: Oct 15)",
++            "Form 1120 (C-Corp)": "April 15 (6-mo ext: Oct 15)",
++            "Form 1041 (Trust/Estate)": "April 15 (5.5-mo ext: Sept 30)",
++            "Form 990 (Exempt Org)": "May 15 (6-mo ext: Nov 15)",
++        },
++        "sec7503": "If a statutory due date falls on a Saturday, Sunday, or legal holiday in DC, performance is timely on the next succeeding business day.",
++        "sec1031_clocks": "45 calendar days from relinquished close to identify replacement property; 180 calendar days (or tax return due date with extensions, if earlier) to close. NO weekend/holiday extension under §7503!",
++    },
++}
++
++_ALIASES: dict[str, str] = {
++    "2026": "brackets_2026",
++    "brackets": "brackets_2026",
++    "standard_deduction": "brackets_2026",
++    "amt": "amt_2026",
++    "sec1031": "1031",
++    "like-kind": "1031",
++    "like_kind": "1031",
++    "boot": "1031",
++    "1367": "scorp_basis",
++    "s-corp": "scorp_basis",
++    "scorp": "scorp_basis",
++    "aaa": "scorp_basis",
++    "depreciation": "macrs",
++    "168": "macrs",
++    "mid-quarter": "macrs",
++    "mid_quarter": "macrs",
++    "half-year": "macrs",
++    "453": "sec453",
++    "installment": "sec453",
++    "1245": "sec453",
++    "recapture": "sec453",
++    "1091": "wash_sale",
++    "wash": "wash_sale",
++    "199a": "qbi",
++    "lease": "asc842",
++    "842": "asc842",
++    "606": "asc606",
++    "ssp": "asc606",
++    "revenue": "asc606",
++    "due": "deadlines",
++    "7503": "deadlines",
++    "calendar": "deadlines",
++}
++
++
++def tax_lookup(topic: str = "list") -> dict[str, Any] | list[str]:
++    """Look up an authoritative US Federal Tax / GAAP table or rule card by topic name or keyword."""
++    q = str(topic or "list").strip().lower()
++    if q in ("", "list", "help", "topics", "all"):
++        return sorted(TAX_DB.keys())
++    if q in TAX_DB:
++        return TAX_DB[q]
++    if q in _ALIASES:
++        return TAX_DB[_ALIASES[q]]
++    for alias, key in _ALIASES.items():
++        if alias in q or q in alias:
++            return TAX_DB[key]
++    for key in TAX_DB:
++        if key in q or q in key:
++            return TAX_DB[key]
++    return {"error": f"Unknown topic {topic!r}", "available_topics": sorted(TAX_DB.keys())}
+diff -ruN '--exclude=__pycache__' '--exclude=*.pyc' /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/tests/test_python_calc.py /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/tests/test_python_calc.py
+--- /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-16slot/serve/tests/test_python_calc.py	1969-12-31 19:00:00.000000000 -0500
++++ /home/jeffrey-watts/model-tests/basalt-inkling-20261121/basalt-0.5.6-32slot/serve/tests/test_python_calc.py	2026-11-29 12:07:26.638033298 -0500
+@@ -0,0 +1,275 @@
++"""Unit tests for Level 3 mid-thought sandboxed Python calculator (serve.calc + Service.run)."""
++from __future__ import annotations
++
++import threading
++import unittest
++
++from serve.calc import CALC_HINT, CalcSession, extract_calc_block, inject_calc_hint, run_calc
++from serve.config import build_parser
++from serve.frontend import ChatTemplate
++from serve.service import Service
++
++
++class ByteTokenizer:
++    """Minimal byte-level tokenizer with dedicated special stop-token IDs."""
++
++    SPECIALS = {"<|im_end|>": 256, "<|endoftext|>": 257}
++    REV_SPECIALS = {v: k for k, v in SPECIALS.items()}
++
++    def encode(self, text: str, parse_special: bool = True, plain=None) -> list[int]:
++        if not parse_special:
++            return list(text.encode("utf-8"))
++        out: list[int] = []
++        i = 0
++        while i < len(text):
++            hit = None
++            for sp, sid in self.SPECIALS.items():
++                if text.startswith(sp, i):
++                    hit = (sp, sid)
++                    break
++            if hit:
++                out.append(hit[1])
++                i += len(hit[0])
++            else:
++                out.extend(text[i].encode("utf-8"))
++                i += 1
++        return out
++
++    def decode(self, ids: list[int]) -> str:
++        out: list[str] = []
++        buf = bytearray()
++        for t in ids:
++            if t in self.REV_SPECIALS:
++                if buf:
++                    out.append(buf.decode("utf-8", errors="replace"))
++                    buf.clear()
++                out.append(self.REV_SPECIALS[t])
++            else:
++                buf.append(t)
++        if buf:
++            out.append(buf.decode("utf-8", errors="replace"))
++        return "".join(out)
++
++
++class ScriptedEngine:
++    """Mock engine that returns scripted byte-token passes and records every pass's prompt."""
++
++    def __init__(self, tok: ByteTokenizer, passes: list[str]):
++        self.tok = tok
++        self.passes = list(passes)
++        self.prompts: list[str] = []
++        self.max_context = 8192
++        self.batch = 0
++        self.last = None
++
++    def alive(self) -> bool:
++        return True
++
++    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
++        prompt_text = self.tok.decode(list(ids))
++        self.prompts.append(prompt_text)
++        idx = len(self.prompts) - 1
++        text = self.passes[idx] if idx < len(self.passes) else ""
++        toks = self.tok.encode(text)[:max_new]
++        self.last = {"generated": len(toks), "decode_ms": 10.0, "reused": 0, "prompt_ms": 1.0}
++        for t in toks:
++            if cancel.is_set():
++                break
++            yield t
++
++
++class TestPythonCalc(unittest.TestCase):
++    def test_sandbox_math_and_ergonomics(self):
++        out, _ = run_calc("Decimal('1500000') - Decimal('800000')")
++        self.assertEqual(out, "700000")
++
++        out2, _ = run_calc("(date(2026, 4, 1) - date(2025, 1, 1)).days")
++        self.assertEqual(out2, "455")
++
++        out3, _ = run_calc("```python\nx = 880000\nprint(x - 80000)\n```")
++        self.assertEqual(out3, "800000")
++
++    def test_persistent_calc_session(self):
++        sess = CalcSession()
++        try:
++            out1, _ = sess.run("def sq(x): return x * x\nchords = [1, 2, 3]\nlen(chords)")
++            self.assertEqual(out1, "3")
++            out2, ms2 = sess.run("sq(12) + int(sqrt(25)) + comb(5, 2) + sum(chords)")
++            self.assertEqual(out2, str(144 + 5 + 10 + 6))
++            self.assertLess(ms2, 50.0)
++        finally:
++            sess.close()
++
++    def test_tir_5_3_2_code_sympy_sql_tax_lookup(self):
++        sess = CalcSession()
++        try:
++            # #5: Self-testing code sandbox (dataclass + private _field + assert)
++            out_cls, _ = sess.run(
++                "@dataclass\nclass Lot:\n    qty: Decimal\n    _basis: Decimal\n"
++                "    def unit(self): return self._basis / self.qty\n"
++                "lot = Lot(Decimal('40'), Decimal('4400'))\n"
++                "assert lot.unit() == Decimal('110')\n"
++                "'CLASS_ASSERT_OK'"
++            )
++            self.assertEqual(out_cls, "CLASS_ASSERT_OK")
++
++            # #3a: In-memory SQLite aggregation (`mem_sql`)
++            out_sql, _ = sess.run(
++                "rows = [{'v': 'Apex', 'a': 14750}, {'v': 'Apex', 'a': 14750}, {'v': 'Trane', 'a': 48500}]\n"
++                "mem_sql('SELECT v, COUNT(*), SUM(a) FROM tx GROUP BY v ORDER BY SUM(a) DESC', {'tx': rows})"
++            )
++            self.assertIn("('Trane', 1, 48500)", out_sql)
++            self.assertIn("('Apex', 2, 29500)", out_sql)
++
++            # #3b: Lazy sympy exact symbolic solving
++            out_sym, _ = sess.run(
++                "import sympy as sp\n"
++                "x = sp.Symbol('x')\n"
++                "sp.solve(sp.Eq(x**2 - 5*x + 6, 0), x)"
++            )
++            self.assertEqual(out_sym, "[2, 3]")
++
++            # #2: Authoritative local tax_lookup (<1ms)
++            out_tax, ms_tax = sess.run(
++                "r = tax_lookup('1031')\n"
++                "m = tax_lookup('macrs')['mid_quarter_5yr_200db_pct']['Q4'][0]\n"
++                "print('1031_OK' if 'FMV_replacement - Deferred_Gain' in str(r) else 'MISS', m)"
++            )
++            self.assertEqual(out_tax, "1031_OK 5.0")
++            self.assertLess(ms_tax, 50.0)
++
++            # Verify serve.* internal modules stay blocked after tax_lookup loads
++            out_block, _ = sess.run("import serve.server")
++            self.assertTrue(out_block.startswith("ERROR:"))
++        finally:
++            sess.close()
++
++    def test_sandbox_blocks_dangerous_code(self):
++        for bad in (
++            "import os\nos.listdir('.')",
++            "from subprocess import run",
++            "open('/etc/passwd').read()",
++            "().__class__.__bases__[0].__subclasses__()",
++            "eval('1+1')",
++            "__import__('os')",
++        ):
++            out, _ = run_calc(bad)
++            self.assertTrue(out.startswith("ERROR:"), f"expected block for {bad!r}, got {out!r}")
++
++    def test_sandbox_timeout(self):
++        out, _ = run_calc("while True: pass", timeout_s=0.3)
++        self.assertIn("timeout", out.lower())
++
++    def test_inject_calc_hint_idempotent(self):
++        m1 = inject_calc_hint([{"role": "user", "content": "hi"}])
++        self.assertEqual(m1[0]["role"], "system")
++        self.assertIn(CALC_HINT, m1[0]["content"])
++        m2 = inject_calc_hint(m1)
++        self.assertEqual(m2[0]["content"].count(CALC_HINT), 1)
++
++        orig = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "2+2"}]
++        m3 = inject_calc_hint(orig)
++        self.assertIn("Be brief.", m3[0]["content"])
++        self.assertIn(CALC_HINT, m3[0]["content"])
++        self.assertEqual(orig[0]["content"], "Be brief.")  # caller list not mutated
++
++    def test_extract_calc_block(self):
++        self.assertIsNone(extract_calc_block("thinking <calc>1+1"))
++        self.assertEqual(extract_calc_block("step 1 <calc>2+3</calc>"), "2+3")
++
++    def test_config_flags(self):
++        ap = build_parser()
++        args = ap.parse_args([])
++        self.assertEqual(args.python_calc, "off")
++        self.assertEqual(args.python_calc_max_calls, 8)
++        args2 = ap.parse_args(["--python-calc", "auto", "--python-calc-max-calls", "4"])
++        self.assertEqual(args2.python_calc, "auto")
++        self.assertEqual(args2.python_calc_max_calls, 4)
++
++    def test_mid_thought_kv_continuation_in_service_run(self):
++        tok = ByteTokenizer()
++        # Pass 1 thinks and emits <calc>1500000 - 800000</calc> (plus ignored overshoot after </calc>).
++        # Pass 2 receives the injected <calc_result>\n700000\n</calc_result>\n and finishes answering.
++        eng = ScriptedEngine(
++            tok,
++            [
++                "Let me compute: <calc>1500000 - 800000</calc> ignored overshoot",
++                "Got it, basis is 700000.</think>\n700000<|im_end|>",
++            ],
++        )
++        tpl = ChatTemplate("{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant: <think>\n")
++        svc = Service(eng, tok, tpl, model_name="test-model")
++        svc.answer_room = 0
++        svc.python_calc = "auto"
++
++        # Auto hint enabled when no tools, disabled when tools are supplied (protects Hermes KV cache)
++        self.assertTrue(svc.calc_hint_enabled({}, None, True))
++        self.assertFalse(svc.calc_hint_enabled({}, [{"type": "function", "function": {"name": "bash"}}], True))
++        self.assertTrue(svc.calc_hint_enabled({"python_calc": True}, [{"type": "function"}], True))
++        self.assertFalse(svc.calc_hint_enabled({"python_calc": False}, None, True))
++
++        ids = tok.encode("user: compute\nassistant: <think>\n")
++        events = list(svc.run(ids, True, None, 512, {}, threading.Event()))
++
++        self.assertEqual(len(eng.prompts), 2, "expected 2 passes (calc pause + seamless continuation)")
++        self.assertIn("<calc_result>\n700000\n</calc_result>", eng.prompts[1])
++        self.assertNotIn("ignored overshoot", eng.prompts[1])
++
++        reasoning = "".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "reasoning")
++        content = "".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "content")
++        self.assertIn("<calc_result>\n700000\n</calc_result>", reasoning)
++        self.assertEqual(content.strip(), "700000")
++
++    def test_mid_thought_calc_respects_off_and_max_calls(self):
++        tok = ByteTokenizer()
++        eng = ScriptedEngine(tok, ["<calc>1+1</calc></think>2<|im_end|>"])
++        tpl = ChatTemplate("assistant: <think>\n")
++        svc = Service(eng, tok, tpl, model_name="test-model")
++        svc.answer_room = 0
++        svc.python_calc = "off"
++
++        ids = tok.encode("assistant: <think>\n")
++        list(svc.run(ids, True, None, 256, {}, threading.Event()))
++        self.assertEqual(len(eng.prompts), 1)
++
++    def test_native_inkling2_python_calc_continuation(self):
++        from serve.models.inkling2 import Inkling2
++
++        tok = ByteTokenizer()
++        # Add Inkling2 special stop token to our test tokenizer
++        tok.SPECIALS = {**ByteTokenizer.SPECIALS, "<|content_model_end_sampling|>": 258}
++        tok.REV_SPECIALS = {v: k for k, v in tok.SPECIALS.items()}
++
++        pass1 = (
++            '<|message_model|><|content_thinking|>Let me multiply via python_calc.<|end_message|>'
++            '<|message_model|>python_calc<|content_invoke_tool_json|>'
++            '{"name":"python_calc","args":{"code":"987654321 * 123456789 + 42"}}'
++            '<|end_message|><|content_model_end_sampling|>'
++        )
++        pass2 = (
++            '<|message_model|><|content_thinking|>Exact result received.<|end_message|>'
++            '<|message_model|><|content_text|>121932631112635311<|end_message|>'
++            '<|content_model_end_sampling|>'
++        )
++        eng = ScriptedEngine(tok, [pass1, pass2])
++        tpl = ChatTemplate("prompt")
++        svc = Service(eng, tok, tpl, model_name="inkling2-mini", dialect=Inkling2())
++        svc.answer_room = 0
++        svc.python_calc = "auto"
++
++        ids = tok.encode("prompt")
++        events = list(svc.run(ids, True, None, 1024, {}, threading.Event()))
++
++        self.assertEqual(len(eng.prompts), 2)
++        self.assertIn("<|message_tool|>python_calc<|content_text|>121932631112635311<|end_message|>", eng.prompts[1])
++        tool_events = [ev for kind, ev in events if kind == "event" and ev.kind in ("tool_start", "tool_args", "tool_call")]
++        self.assertEqual(tool_events, [], "internal python_calc tool events must not leak to client")
++        content = "".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "content")
++        reasoning = "".join(ev.text for kind, ev in events if kind == "event" and ev.kind == "reasoning")
++        self.assertEqual(content.strip(), "121932631112635311")
++        self.assertIn("[python_calc]", reasoning)
++        self.assertIn("121932631112635311", reasoning)
++
++
++if __name__ == "__main__":
++    unittest.main()

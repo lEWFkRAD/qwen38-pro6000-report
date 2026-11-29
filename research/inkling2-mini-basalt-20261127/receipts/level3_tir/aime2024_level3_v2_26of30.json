@@ -1,0 +1,269 @@
+{
+  "config": {
+    "benchmarks": "aime2024",
+    "download_only": false,
+    "url": "http://127.0.0.1:8010",
+    "api_key_file": "/home/jeffrey-watts/model-tests/basalt-inkling-20261121/.api_key",
+    "model": null,
+    "max_tokens": 8192,
+    "reasoning_budget_tokens": 0,
+    "effort": null,
+    "concurrency": 10,
+    "limit": 0,
+    "out_json": "/home/jeffrey-watts/onyx-engine/bench_live_aime2024_level3_v2.json"
+  },
+  "results": {
+    "aime2024": {
+      "correct": 26,
+      "total": 30,
+      "acc_pct": 86.67,
+      "rep_pct": 20.0,
+      "n_length": 0,
+      "mean_tokens": 4181.3,
+      "elapsed_sec": 159.8,
+      "agg_tok_s": 785.0,
+      "records": [
+        {
+          "id": "aime24_60",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 1060,
+          "error": ""
+        },
+        {
+          "id": "aime24_61",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 4457,
+          "error": ""
+        },
+        {
+          "id": "aime24_62",
+          "correct": true,
+          "repetition": true,
+          "finish_reason": "stop",
+          "completion_tokens": 3945,
+          "error": ""
+        },
+        {
+          "id": "aime24_63",
+          "correct": false,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 7297,
+          "error": "pred=None,gold=385"
+        },
+        {
+          "id": "aime24_64",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 2136,
+          "error": ""
+        },
+        {
+          "id": "aime24_65",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 6023,
+          "error": ""
+        },
+        {
+          "id": "aime24_66",
+          "correct": true,
+          "repetition": true,
+          "finish_reason": "stop",
+          "completion_tokens": 7198,
+          "error": ""
+        },
+        {
+          "id": "aime24_67",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 809,
+          "error": ""
+        },
+        {
+          "id": "aime24_68",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 1694,
+          "error": ""
+        },
+        {
+          "id": "aime24_69",
+          "correct": true,
+          "repetition": true,
+          "finish_reason": "stop",
+          "completion_tokens": 1306,
+          "error": ""
+        },
+        {
+          "id": "aime24_70",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 7178,
+          "error": ""
+        },
+        {
+          "id": "aime24_71",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 2143,
+          "error": ""
+        },
+        {
+          "id": "aime24_72",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 855,
+          "error": ""
+        },
+        {
+          "id": "aime24_73",
+          "correct": false,
+          "repetition": true,
+          "finish_reason": "stop",
+          "completion_tokens": 7179,
+          "error": "pred=0,gold=197"
+        },
+        {
+          "id": "aime24_74",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 6117,
+          "error": ""
+        },
+        {
+          "id": "aime24_75",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 855,
+          "error": ""
+        },
+        {
+          "id": "aime24_76",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 7000,
+          "error": ""
+        },
+        {
+          "id": "aime24_77",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 5288,
+          "error": ""
+        },
+        {
+          "id": "aime24_78",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 7023,
+          "error": ""
+        },
+        {
+          "id": "aime24_79",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 1793,
+          "error": ""
+        },
+        {
+          "id": "aime24_80",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 6670,
+          "error": ""
+        },
+        {
+          "id": "aime24_81",
+          "correct": true,
+          "repetition": true,
+          "finish_reason": "stop",
+          "completion_tokens": 7178,
+          "error": ""
+        },
+        {
+          "id": "aime24_82",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 2982,
+          "error": ""
+        },
+        {
+          "id": "aime24_83",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 1989,
+          "error": ""
+        },
+        {
+          "id": "aime24_84",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 869,
+          "error": ""
+        },
+        {
+          "id": "aime24_85",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 7178,
+          "error": ""
+        },
+        {
+          "id": "aime24_86",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 1243,
+          "error": ""
+        },
+        {
+          "id": "aime24_87",
+          "correct": true,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 1361,
+          "error": ""
+        },
+        {
+          "id": "aime24_88",
+          "correct": false,
+          "repetition": true,
+          "finish_reason": "stop",
+          "completion_tokens": 7434,
+          "error": "pred=None,gold=127"
+        },
+        {
+          "id": "aime24_89",
+          "correct": false,
+          "repetition": false,
+          "finish_reason": "stop",
+          "completion_tokens": 7179,
+          "error": "pred=0,gold=902"
+        }
+      ]
+    }
+  }
+}

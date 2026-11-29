@@ -1,0 +1,397 @@
+{
+  "alpha": 0.45,
+  "model": "/home/jeffrey-watts/model-tests/basalt-inkling-20261121/models/Inkling-2-Mini-Uncensored-Onyx-RSI-v5-Soup45-DSparkV2-NVFP4-q8coda.basalt",
+  "benchmarks": {
+    "gpqa_diamond": {
+      "correct": 155,
+      "total": 198,
+      "acc_pct": 78.28,
+      "rep_pct": 1.52,
+      "n_length": 3,
+      "mean_tokens": 2010.5,
+      "elapsed_sec": 487.7,
+      "agg_tok_s": 816.3
+    },
+    "aime2024": {
+      "correct": 25,
+      "total": 30,
+      "acc_pct": 83.33,
+      "rep_pct": 10.0,
+      "n_length": 5,
+      "mean_tokens": 3654.8,
+      "elapsed_sec": 142.7,
+      "agg_tok_s": 768.2
+    },
+    "blind192": {
+      "overall": {
+        "correct": 182,
+        "total": 192,
+        "acc_pct": 94.79,
+        "rep_pct": 0.0,
+        "n_length": 3,
+        "mean_tokens": 790.4,
+        "total_tokens": 151753
+      },
+      "by_domain": {
+        "code": {
+          "correct": 24,
+          "total": 24,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 512.2,
+          "total_tokens": 12293
+        },
+        "math": {
+          "correct": 89,
+          "total": 96,
+          "acc_pct": 92.71,
+          "rep_pct": 0.0,
+          "n_length": 3,
+          "mean_tokens": 878.6,
+          "total_tokens": 84350
+        },
+        "tax_gaap": {
+          "correct": 45,
+          "total": 48,
+          "acc_pct": 93.75,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 1048.9,
+          "total_tokens": 50348
+        },
+        "tool": {
+          "correct": 24,
+          "total": 24,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 198.4,
+          "total_tokens": 4762
+        }
+      },
+      "by_subtype": {
+        "code:accounting_ledger": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 662.0,
+          "total_tokens": 1324
+        },
+        "code:dp_coin_change": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 349.5,
+          "total_tokens": 699
+        },
+        "code:financial_calc": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 526.5,
+          "total_tokens": 1053
+        },
+        "code:graph_shortest_path": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 648.5,
+          "total_tokens": 1297
+        },
+        "code:graph_topo_sort": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 485.5,
+          "total_tokens": 971
+        },
+        "code:interval_merge": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 457.5,
+          "total_tokens": 915
+        },
+        "code:lru_cache": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 620.5,
+          "total_tokens": 1241
+        },
+        "code:matrix_transform": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 692.0,
+          "total_tokens": 1384
+        },
+        "code:rate_limiter": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 380.5,
+          "total_tokens": 761
+        },
+        "code:sliding_window": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 512.0,
+          "total_tokens": 1024
+        },
+        "code:stack_parser": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 287.5,
+          "total_tokens": 575
+        },
+        "code:string_codec": {
+          "correct": 2,
+          "total": 2,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 524.5,
+          "total_tokens": 1049
+        },
+        "math:ab_math": {
+          "correct": 31,
+          "total": 32,
+          "acc_pct": 96.88,
+          "rep_pct": 0.0,
+          "n_length": 1,
+          "mean_tokens": 890.4,
+          "total_tokens": 28493
+        },
+        "math:blind_dsr_hard": {
+          "correct": 58,
+          "total": 64,
+          "acc_pct": 90.62,
+          "rep_pct": 0.0,
+          "n_length": 2,
+          "mean_tokens": 872.8,
+          "total_tokens": 55857
+        },
+        "tax_gaap:capital_loss_netting": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 475.5,
+          "total_tokens": 1902
+        },
+        "tax_gaap:gaap_asc606_ssp": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 657.5,
+          "total_tokens": 2630
+        },
+        "tax_gaap:gaap_asc842_lease": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 1399.8,
+          "total_tokens": 5599
+        },
+        "tax_gaap:gaap_cash_to_accrual": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 692.5,
+          "total_tokens": 2770
+        },
+        "tax_gaap:grounded_fed_2026_amt": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 481.2,
+          "total_tokens": 1925
+        },
+        "tax_gaap:grounded_fed_2026_brackets": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 560.8,
+          "total_tokens": 2243
+        },
+        "tax_gaap:grounded_state_ms": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 437.5,
+          "total_tokens": 1750
+        },
+        "tax_gaap:macrs_179_bonus": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 852.0,
+          "total_tokens": 3408
+        },
+        "tax_gaap:partnership_704d_752": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 1399.2,
+          "total_tokens": 5597
+        },
+        "tax_gaap:qbi_199a": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 1815.0,
+          "total_tokens": 7260
+        },
+        "tax_gaap:scorp_basis_ordering": {
+          "correct": 3,
+          "total": 4,
+          "acc_pct": 75.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 2091.8,
+          "total_tokens": 8367
+        },
+        "tax_gaap:sec_1031_exchange": {
+          "correct": 2,
+          "total": 4,
+          "acc_pct": 50.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 1724.2,
+          "total_tokens": 6897
+        },
+        "tool:clarify_missing_arg": {
+          "correct": 5,
+          "total": 5,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 98.8,
+          "total_tokens": 494
+        },
+        "tool:finance_report": {
+          "correct": 3,
+          "total": 3,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 129.0,
+          "total_tokens": 387
+        },
+        "tool:ledger_post": {
+          "correct": 4,
+          "total": 4,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 188.2,
+          "total_tokens": 753
+        },
+        "tool:list_arg_tool": {
+          "correct": 3,
+          "total": 3,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 193.3,
+          "total_tokens": 580
+        },
+        "tool:macrs_tool": {
+          "correct": 3,
+          "total": 3,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 325.3,
+          "total_tokens": 976
+        },
+        "tool:state_nexus": {
+          "correct": 3,
+          "total": 3,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 228.0,
+          "total_tokens": 684
+        },
+        "tool:tax_lookup": {
+          "correct": 3,
+          "total": 3,
+          "acc_pct": 100.0,
+          "rep_pct": 0.0,
+          "n_length": 0,
+          "mean_tokens": 296.0,
+          "total_tokens": 888
+        }
+      },
+      "elapsed_sec": 182.72,
+      "agg_tok_s": 830.5
+    },
+    "livecodebench_16k": {
+      "correct": 128,
+      "total": 175,
+      "acc_pct": 73.14,
+      "rep_pct": 24.57,
+      "n_length": 23,
+      "mean_tokens": 7125.5,
+      "elapsed_sec": 1642.9,
+      "agg_tok_s": 759.0
+    }
+  },
+  "log_stats": {
+    "n_done": 492,
+    "n_stop": 479,
+    "n_length": 13,
+    "sum_tg": 923891,
+    "w_acc_pct": 88.05,
+    "w_dl": 1.938,
+    "live_total_med_tps": 740,
+    "live_total_p90_tps": 861
+  },
+  "elapsed_sec": 2470.5
+}

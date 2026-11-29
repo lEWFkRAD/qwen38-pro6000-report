@@ -235,7 +235,43 @@ Decode kernels are unchanged from `turbo5`, so our verified `#1` LocalMaxxing de
 
 - **Live 12×262K Production Cutover (`inkling-basalt-pinned.service`):** Promoted **`pinned-20261128-turbo6` + `Inkling-2-Mini-Uncensored-Onyx-RSI-v3-DSparkDistill-NVFP4-q8coda.basalt`** (`90,684 / 97,887 MiB` VRAM used, `~7.0 GiB` free, `147.3 ms` exact `'OK'` canary, live 21.8K-token uncached prefill at **`17,447 tok/s`** in `1.2 s` and `492.9–556.6 tok/s` live decode at `82–87%` DSpark, `pcie=0.0%`).
 
+## Update — November 29: `pinned-20261129-turbo6-32slot` (Single-Process 32-Row Fused SM120 MMA, 15M Corpus N-Gram, 242.8K-Token Audit, & Native Level 3 TIR — 48/48 Tax/GAAP & 26/30 AIME 2024)
+
+Promoted **`pinned-20261129-turbo6-32slot`** (`basalt-engine` `sha256: 320786504af9629bb83a2d328cff5be6a8a3864415c43b4295c37d2b360ac0d1`, C++/CUDA delta `turbo6_32slot_delta_from_turbo6.patch` `sha256: f071aeba783e340d1c595ffc71dfddaae8b5f0f94e551d7ea2117dabf85408a5`, Python server delta `basalt_serve_32slot_level3_tir.patch` `sha256: 5e8208a83bd02b677a71d7bd4be3f9705cca6bdee6db13a06a39489c2250f247`) paired with **`Inkling-2-Mini-Uncensored-Onyx-RSI-v5-Soup45-DSparkV2-NVFP4-q8coda.basalt`** live on `12 × 262,144` full-context production (`inkling-basalt-pinned.service` + `basalt-door-8010.service` hardened with `request_queue_size = 128`):
+
+1. **Single-Process 32-Row Fused SM120 Tensor Core MMA (`1,140.4 tok/s` at 32 streams, 100% bit-exact):**
+   - Widened Basalt's decode window from `16 → 32` rows (`kDecodeRows = 32`, `kWindowSegsMax = 32`, `kConvRing = 64`, `kFrRing = 32`, `PARALLEL_MAX = 32`), keeping `<= 16` SASS unchanged while adding fused single-read 32-column Tensor Core MMA kernels (`native_q80_mma_wide32_kernel` for the 200K LM head across 4×8=32 cols with two-wave reduction, `native_q8p_mma32_kernel` / `native_q8p_mma32_seg_kernel` for Q/K/V/O attention projections, and `ctrl_down_kernel<2, 32>`).
+   - **32-stream scaling (`RSI-v5-Soup45`, `1,024` tok/agent, `64K` ctx):** `2×16` dual replicas `889.1 tok/s` (`94.1 GiB` VRAM, `0.9 GiB` RAM spill) → `1×32` chunked `989.3 tok/s` → **`1×32` Fused 32-Col MMA `1,140.4 tok/s` (`~1,250` steady GPU; `1,122.8 tok/s` 32/32 through `:8010`, `75.9 GiB` VRAM, `0` RAM spill)** — **+28.3% faster** and **18.5 GiB less VRAM** than 2×16 replicas.
+   - **Cross-slot bit-exact parity:** 32 simultaneous `temp=0, seed=42` calls matched solo `rows=1` bit-for-bit on all 32 slots (`content` and `reasoning_content`).
+   - **Live 12×262K Production (`100% GPU residency`, `0` RAM spill):** `12 × 262,144` FP8 KV slots (`17.1 GiB` weights + `~4.7 GiB`/slot, `91.3 GiB` resident / `~6.0 GiB` free for dynamic vision) leaves **20 extra decode rows** for speculative DSpark + N-gram drafting even when all 12 full-context slots run concurrently.
+2. **Lossless 15M-Token Corpus N-Gram Table (`BASALT_NGRAM_TABLE`, `0 B` VRAM):**
+   - Built `inkling_bearden_code_tax.bng` (`14,999,983` tokens from `45,972` zero-PII code/accounting/tax documents, `2.62 GiB` mmap pre-warmed into Linux page cache). Verified `4/4` bit-exact SHA-256 parity vs baseline; solo warm decode reached `399.1 tok/s` (Beancount), `445.4 tok/s` (Python), and **406–578 tok/s** on live 45K–82K agent sessions (`acc=88–90%`, `dl=4.6–5.2`, `0.1s` TTFT).
+3. **242,861-Token (92.6% of 262K Ceiling) 3-Turn Synthetic Forensic Ledger Audit (`100% PASS` in `47.7 s`):**
+   - 3,550 synthetic zero-PII Beancount transactions (`805,313` chars) with 4 buried defects (duplicate wire, misclassified CapEx, *missing* Sept rent by absence, $9K intercompany transposition):
+   - **Turn 1 (Cold `242,407` tok):** **`8,501 tok/s`** prefill (`28.52 s`), **`221.2 tok/s`** decode at 242K ctx, **4/4 defects found** (`33.93 s`).
+   - **Turn 2 (Warm `242,735` tok):** **`99.9%` KV cache hit (`0.29 s` pp)**, native Level 3 `python_calc` fired at 242.7K ctx, **exact 3/3** Net Income adjustment (`4.20 s` @ `208.9 tok/s`).
+   - **Turn 3 (Warm `242,861` tok):** **`99.9%` KV cache hit (`0.28 s` pp)**, **`beancount.loader PASS (3,572 total txns, 0 errors)`** (`9.44 s` @ `192.8 tok/s`). Peak telemetry: `99.3%` avg GPU util, `511.8 W`, `77°C`, `93,041 MiB` VRAM (`0` OOM, `0` RAM spill).
+4. **Native Level 3 Tool-Integrated Reasoning (TIR) Directly Inside Basalt (`--python-calc auto --answer-room 512`):**
+   - Built a persistent per-request sandboxed Python REPL (`serve/calc.py`, `CalcSession`: isolated `python3 -I -S`, AST allowlist, `RLIMIT_FSIZE=0`, `512 MiB` RAM cap, ~1–2ms follow-up calls) with `@dataclass`/class `assert` self-testing, lazy `sympy` symbolic algebra, in-memory `sqlite3` (`mem_db`/`mem_sql`), plus a `<1 ms` local authoritative US Tax & GAAP engine (`serve/tax_lookup.py`: `1031`, `scorp_basis`, `macrs`, `brackets_2026`, `amt_2026`, `sec453`, `wash_sale`, `qbi`, `asc842`, `asc606`, `deadlines`).
+   - Intercepts native Inkling-2 `python_calc` and `tax_lookup` blocks inside `Service.run()`, executes in 0.05–20ms, injects `<|message_tool|>...<|end_message|>` directly onto the **exact same live KV slot** (zero prompt re-prefill), and leaves tool-bearing clients like Hermes completely untouched unless opted in (`"python_calc": true`).
+   - Added `--repair-turns N` parallel verifier-guided self-repair to `onyx-engine/multibrain.py`, flipping 1-shot `0%` adversarial Python wash-sale/split tests to **3/3 (100% PASS, fastest 71.1 s @ 493–530 tok/s)**.
+
+### Level 3 Onyx Stack vs. Raw `RSI-v5-Soup45` Live Benchmark Receipts (`:8010`, `concurrency=10`, Zero Downtime)
+
+| Benchmark | Raw `RSI-v5-Soup45` Baseline | **Live Level 3 Onyx Stack** | Delta & Speed | Receipt |
+|---|---:|---:|---|---|
+| **Blind192 US Tax & GAAP** *(48 Qs, 12 subtypes @ 4K)* | 45/48 (93.75%) | **48/48 (100.00%)** | **+6.25 pp · 0% rep · 0 trunc · 912.5 agg tok/s (64.7 s)** | `blind_tax_gaap_level3_v5_48of48.json` |
+| **Blind192 Code** *(24 Qs @ 4K)* | 24/24 (100.00%) | **24/24 (100.00%)** | Perfect · `0` trunc | `blind192_level3_v3.json` |
+| **Blind192 Tool** *(24 Qs @ 4K)* | 24/24 (100.00%) | **24/24 (100.00%)** | Perfect · `0` trunc | `blind192_level3_v3.json` |
+| **AIME 2024** *(30 Olympiad Qs @ 8K)* | 25/30 (83.33%, 5 trunc) | **26/30 (86.67%, 0 trunc)** | **+3.34 pp NEW HIGH · 785.0 agg tok/s (159.8 s)** | `aime2024_level3_v2_26of30.json` |
+| **4-Trap CPA Tax Pack** *(§1031, S-Corp, MACRS MQ, §453/§1245)* | 0/4 on §1031 | **4/4 (100.00%)** | All 4 traps exact in `24.3 s` (`404 tok/s` on §1031) | Live verified |
+
+*(Note: on tight `4K` Blind192 Math, spending a turn on Python scored `87/96 = 90.62%` vs raw `89/96 = 92.71%`; on 8K AIME 2024, Level 3 lifted accuracy to `86.67%` with `0` truncations.)*
+
 ## Files
+
+- `turbo6_32slot_delta_from_turbo6.patch`, `basalt_serve_32slot_level3_tir.patch` — bit-exact 32-row fused SM120 MMA C++/CUDA delta (`sha256: f071aeba...`) and Python server 32-slot + native Level 3 TIR (`CalcSession`, `sympy`, `mem_sql`, `tax_lookup`, `--answer-room` wrap fix) delta (`sha256: 5e8208a8...`)
+- `receipts/level3_tir/{aime2024_level3_v2_26of30,blind_tax_gaap_level3_v5_48of48,blind192_level3_v3,rsi_v5_soup45_raw_baseline}.json` — official live `:8010` Level 3 TIR benchmark receipts and raw `RSI-v5-Soup45` baseline
 
 - `turbo6_delta_from_turbo5.patch`, `turbo6_delta_from_turbo4.patch` — bit-exact `pinned-20261128-turbo6` prefill/TTFT source deltas (`sha256: 64537aab...` over `turbo5`; `fc0223f7...` cumulative over `turbo4`)
 - `receipts/localmaxxing/turbo6_fp16_{code-v1_ttft60.76ms,code-v1_582.9,reasoning-v1_ttft61.33ms,reasoning-v1_551.2}_local.json` — unsubmitted solo-mode `lmx` `turbo6` prefill/TTFT & decode receipts
